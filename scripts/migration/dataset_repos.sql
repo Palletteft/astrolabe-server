@@ -1,0 +1,42 @@
+-- Schema fragment for astrolabe-server (MySQL).
+-- Apply in dependency order if needed; see sibling files under scripts/migration/.
+
+-- dataset_repos (validator-friendly: utf8mb4_general_ci, NOT NULL + defaults, uniq_ unique key)
+CREATE TABLE IF NOT EXISTS `dataset_repos` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'Primary key; dataset_repos.id',
+  `namespace` varchar(255) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Namespace',
+  `repo_name` varchar(255) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Repository name (dataset name)',
+  `repo_description` text COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'Repository description (column renamed from reserved word description)',
+  `private` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Whether the repository is private',
+  `created_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT 'Repository creation time',
+  `created_by` varchar(255) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Creator identifier',
+  `updated_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT 'Last update time',
+  `repo_source` varchar(255) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Data source label',
+  `storage_mode` varchar(32) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'compass_s3=S3 Parquet on Compass side; ais_reference=AIS mapping only',
+  `download_count` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'Cumulative download count (read temporary S3 credential success count)',
+  `latest_version_id` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'Latest version id; denormalized for list queries',
+  `latest_version_seq` varchar(512) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Latest version_seq',
+  `latest_version_author` varchar(255) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Latest version author',
+  `latest_version_at` datetime(3) NOT NULL DEFAULT '1970-01-01 00:00:00' COMMENT 'Latest version activity time; epoch sentinel if none (DATETIME(3): avoids TIMESTAMP min default issues)',
+  `scene` varchar(64) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Latest scene tags from dataset_versions_tb.scene',
+  `schema_format` varchar(128) COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'Latest schema_format from version row',
+  `is_benchmark` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Benchmark flag from latest version metadata.benchmark',
+  `cached_task_categories` text COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'Comma-separated task_categories from metadata',
+  `cached_languages` text COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'Comma-separated languages from metadata',
+  `cached_modalities` text COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'Comma-separated modalities from metadata',
+  `cached_size_categories` text COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'Comma-separated size categories from metadata',
+  `cached_num_rows` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'Row count of latest version (from metadata.num_rows)',
+  `cached_size_bytes` bigint unsigned NOT NULL DEFAULT 0 COMMENT 'Total bytes of latest version (from dataset_versions_tb.size_bytes)',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_namespace_repo_name` (`namespace`,`repo_name`),
+  KEY `idx_namespace` (`namespace`),
+  KEY `idx_repo_name` (`repo_name`),
+  KEY `idx_created_at` (`created_at` DESC),
+  KEY `idx_repo_source` (`repo_source`),
+  KEY `idx_repo_source_id` (`repo_source`,`id`) COMMENT 'Listing: filter by source + paginate by id',
+  KEY `idx_storage_mode` (`storage_mode`),
+  KEY `idx_scene` (`scene`),
+  KEY `idx_schema_format` (`schema_format`),
+  KEY `idx_is_benchmark` (`is_benchmark`),
+  KEY `idx_latest_version_at` (`latest_version_at` DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Repositories table; basic repository metadata';

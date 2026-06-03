@@ -1,0 +1,121 @@
+# ---- 路径配置 ----
+paths:
+  # 模型类型 (用于自动选择 recipe, 可被 --model CLI 参数覆盖)
+  # 可选: qwen3_600m, qwen3_1p7b, qwen3_4b, qwen3_8b, qwen3_14b, qwen3_32b,
+  #       qwen3_30b_a3b, qwen3_235b_a22b, compass_v4, compass_max, compass_v4_6b_a1b
+  model_type: qwen3_600m
+
+  # HF 模型路径 (提供模型结构 + tokenizer), compass 模型采用本地 hf 目录
+  hf_model: Qwen/Qwen3-0.6B
+
+  # 已有 Megatron checkpoint 路径 (CPT 从此 checkpoint 继续训练)
+  # 需先通过 conversions/convert_hf_to_megatron.sh 转换
+  pretrained_checkpoint: ./checkpoints/qwen3_600m_megatron
+
+# ---- 模型配置 ----
+model:
+  seq_length: 4096
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  sequence_parallel: false
+  virtual_pipeline_model_parallel_size: null
+  pipeline_dtype: "torch.bfloat16"
+
+  # MoE 模型配置 (Dense 模型注释掉即可)
+  # expert_model_parallel_size: 1
+  # expert_tensor_parallel_size: 1
+  # mtp_num_layers: 0
+  # mtp_loss_scaling_factor: null
+  # moe_grouped_gemm: true
+
+  # Recompute (大模型显存优化, 小模型可关闭)
+  # recompute_granularity: full
+  # recompute_method: uniform
+  # recompute_num_layers: 1
+
+# ---- 数据集配置 ----
+# 数据需先用 cpt/preprocess_data.sh 转为 .bin/.idx 格式
+dataset:
+  # -- 数据下载配置 (preprocess_data.sh --config 时使用) --
+  download:
+    repo_name: shikang.ng/cc_filter_hq_v1
+    version: ""
+    config: pretrain_part_with_tokens
+    save_path: /home/work/data/cpt/cc_filter_hq_v1.jsonl
+
+  # 单数据集: 预处理后的文件前缀 (不含 .bin/.idx 后缀)
+  data_path: /home/work/data/cpt/preprocessed_text_document
+
+  # 多数据集混合 (权重 + 路径交替排列, 与 data_path 二选一):
+  # data_path:
+  #   - 0.7
+  #   - /path/to/dataset_a_text_document
+  #   - 0.3
+  #   - /path/to/dataset_b_text_document
+
+  # Train/Valid/Test 切分比例
+  split: "9999,8,2"
+  sequence_length: 4096
+
+# ---- 训练配置 ----
+train:
+  train_iters: 10000
+  global_batch_size: 64
+  micro_batch_size: 1
+  eval_iters: 32
+  eval_interval: 500
+  manual_gc: true
+  manual_gc_interval: 100
+
+# ---- 优化器配置 ----
+optimizer:
+  optimizer: "adam"
+  lr: 1.0e-5
+  min_lr: 1.0e-6
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-08
+  clip_grad: 1.0
+  bf16: true
+  use_distributed_optimizer: true
+
+# ---- 学习率调度器 ----
+scheduler:
+  lr_decay_style: "cosine"
+  lr_warmup_fraction: 0.01
+
+# ---- Checkpoint 配置 ----
+checkpoint:
+  save: /home/work/nemo_experiments/qwen3_600m_cpt/checkpoints
+  save_interval: 500
+  load: /home/work/nemo_experiments/qwen3_600m_cpt/checkpoints
+  ckpt_format: "torch_dist"
+  fully_parallel_save: true
+  async_save: false
+  save_optim: true
+  save_rng: true
+  load_optim: false
+  load_rng: false
+
+# ---- DDP 配置 ----
+ddp:
+  check_for_nan_in_grad: true
+  grad_reduce_in_fp32: true
+  overlap_grad_reduce: true
+  overlap_param_gather: true
+  average_in_collective: true
+  use_distributed_optimizer: true
+
+# ---- 日志配置 ----
+logger:
+  log_interval: 10
+  tensorboard_dir: /home/work/nemo_experiments/qwen3_600m_cpt/tb_logs
+  log_params_norm: false
+  log_throughput: true
+  log_timers_to_tensorboard: true
+
+# ---- 随机种子 ----
+rng:
+  seed: 1234

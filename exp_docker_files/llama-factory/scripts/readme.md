@@ -1,0 +1,1 @@
+llamafactory 的脚本放在根目录的 scripts 下

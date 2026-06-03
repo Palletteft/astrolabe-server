@@ -1,0 +1,128 @@
+# =============================================================================
+# CompassV4 1.5B LoRA SFT Configuration
+# Model: CompassV4ForCausalLM
+# =============================================================================
+
+# ---- 路径配置 ----
+paths:
+  model_type: compass_v4_1p5b
+  hf_model: /workspace/compass-v4-dense
+  pretrained_checkpoint: /workspace/compass-v4-dense-megatron
+  peft: lora
+
+# ---- 模型配置 ----
+model:
+  seq_length: 4096
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  sequence_parallel: false
+  virtual_pipeline_model_parallel_size: null
+  pipeline_dtype: "torch.bfloat16"
+
+# ---- 训练配置 ----
+train:
+  train_epochs: 1
+  train_iters: null
+  global_batch_size: 8
+  micro_batch_size: 1
+  eval_iters: 0
+  eval_interval: 1000000
+  manual_gc: true
+  manual_gc_interval: 50
+  manual_gc_eval: true
+  apply_rope_fusion: true
+
+# ---- 优化器配置 ----
+optimizer:
+  optimizer: "adam"
+  finetune_lr: 0.0001
+  min_lr: 0.0
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-08
+  clip_grad: 1.0
+  bf16: true
+  use_distributed_optimizer: true
+
+# ---- 学习率调度器 ----
+scheduler:
+  lr_decay_style: "cosine"
+  lr_warmup_fraction: 0.05
+
+# ---- 数据集配置 (SFT Finetuning) ----
+dataset:
+  dataset_root: /home/work/compass_max_new_1_spfs/leon.yao/megatron-bridge/data/processed/compass_sft_50k/
+  seq_length: 4096
+  seed: 1234
+  memmap_workers: 1
+  dataloader_type: "batch"
+  num_workers: 8
+  do_validation: false
+  do_test: false
+  packed_sequence_specs:
+    _target_: megatron.bridge.data.datasets.packed_sequence.PackedSequenceSpecs
+    packed_sequence_size: 4096
+    tokenizer_model_name: "compass_tokenizer"
+  dataset_kwargs:
+    raw_data_path: /home/work/compass_max_new_1_spfs/leon.yao/megatron-bridge/data/sft_data.jsonl
+    pad_to_max_length: false
+    multi_turn_loss_anchor_ids:
+      - "<|im_start|>assistant\n"
+      - "<|im_end|>"
+      - "<NOT USED THIS>"
+
+# ---- Tokenizer 配置 ----
+tokenizer:
+  tokenizer_type: "HuggingFaceTokenizer"
+  tokenizer_model: /home/work/compass_max_new_1_spfs/leon.yao/models/compass-v4/compass-v4-dense
+  hf_tokenizer_kwargs:
+    trust_remote_code: true
+
+# ---- Checkpoint 配置 ----
+checkpoint:
+  save: ./nemo_experiments/compass_v4_1p5b_lora/checkpoints
+  save_interval: null
+  save_epochs: true
+  load: ./nemo_experiments/compass_v4_1p5b_lora/checkpoints
+  ckpt_format: "torch_dist"
+  fully_parallel_save: true
+  async_save: false
+  save_optim: true
+  save_rng: true
+  load_optim: true
+  load_rng: true
+
+# ---- DDP 配置 ----
+ddp:
+  check_for_nan_in_grad: true
+  grad_reduce_in_fp32: true
+  overlap_grad_reduce: true
+  overlap_param_gather: true
+  average_in_collective: true
+  use_distributed_optimizer: true
+  use_megatron_fsdp: false
+
+# ---- 日志配置 ----
+logger:
+  log_interval: 1
+  log_params_norm: false
+  log_throughput: false
+  tensorboard_dir: ./nemo_experiments/compass_v4_1p5b_lora/tb_logs
+  log_timers_to_tensorboard: true
+
+# ---- 随机种子 ----
+rng:
+  seed: 1234
+
+# ---- PEFT (LoRA) 配置 ----
+peft:
+  dim: 8
+  alpha: 16
+  dropout: 0.0
+  target_modules:
+    - linear_qkv
+    - linear_proj
+    - linear_fc1
+    - linear_fc2

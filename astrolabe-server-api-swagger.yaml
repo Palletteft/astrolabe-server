@@ -1,0 +1,3229 @@
+openapi: 3.0.3
+info:
+  title: Dataset API
+  summary: 数据集管理 API，参考 HuggingFace Datasets 页面设计
+  description: |
+    基于现有数据库表结构定义的数据集管理 API，提供数据集列表查询、详情获取、元信息更新及数据行读取等功能。
+    表结构与《数据资产管理服务端数据表设计》一致；与 AIS 同步能力参见《与ais同步数据集方案》（ds_ais_repo_mapping、ds_ais_version_commit_mapping、ds_compass_auth_tab.ais_project_id、version_upload_tasks.ais_sync_*）。
+
+    ## 文档范围（勿与本文件重复）
+    - **实验（Experiments）**、**实验 Run** 等接口：以仓库内 `experiments_api_swagger.yaml` 为准，**不再**在本文件中追加同名路径。
+    - **模型仓库 / 模型版本** 等接口：以仓库内 `models_api_swagger.yaml` 为准，**不再**在本文件中追加同名路径。
+    - 本文件仅覆盖：数据集（含 Portal Web、上传、AIS 同步相关）、Compass Auth Token、根路径与健康检查。
+
+    ## 通用约定
+    - 所有请求和响应均使用 `application/json` 格式
+    - 字符编码统一使用 UTF-8
+    - 所有响应均包含统一的 `code`、`message` 字段
+  version: 1.0.0
+  contact:
+    name: Dataset API Support
+
+servers:
+  - url: /api
+    description: 默认 API 路径前缀
+
+tags:
+  - name: Datasets
+    description: 数据集相关操作
+  - name: Auth
+    description: Compass 鉴权 Token 管理（ds_compass_auth_tab）
+  - name: System
+    description: 系统级接口（根路径、健康检查）
+
+paths:
+  /:
+    get:
+      tags:
+        - System
+      summary: 根路径
+      description: 返回欢迎信息和 API 文档路径
+      operationId: root
+      responses:
+        "200":
+          description: 成功返回欢迎信息
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Welcome to Astrolabe Server"
+                  version:
+                    type: string
+                    example: "0.1.0"
+                  docs:
+                    type: string
+                    example: "/astrolabe/docs"
+
+  /health:
+    get:
+      tags:
+        - System
+      summary: 健康检查
+      description: 基础健康检查接口
+      operationId: healthCheck
+      responses:
+        "200":
+          description: 服务健康
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "healthy"
+
+  /astrolabe/health:
+    get:
+      tags:
+        - System
+      summary: 部署健康检查
+      description: 部署环境健康检查接口
+      operationId: astrolabeHealthCheck
+      responses:
+        "200":
+          description: 服务健康
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "healthy"
+
+  /datasets/web/datasets-role:
+    get:
+      tags:
+        - Datasets
+      summary: 获取当前用户的数据集权限角色
+      description: |
+        根据请求中的 Compass Cookie 解析用户邮箱；若邮箱在配置中心算法角色邮箱列表（与 `get_datasets_eval_emails` 同源）中则返回 `algorithm`
+        （对**评测集**限制预览与下载；非评测集与 full 一致），否则返回 `full`。
+      operationId: getDatasetsRole
+      parameters:
+        - name: Cookie
+          in: header
+          required: false
+          schema:
+            type: string
+          description: 浏览器 Cookie（含 Compass 登录态），用于解析当前用户
+      responses:
+        "200":
+          description: 成功返回角色
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetsRoleResponse"
+
+  /datasets/web/list:
+    get:
+      tags:
+        - Datasets
+      summary: 获取数据集列表
+      description: |
+        获取数据集列表；列表项含最新版本摘要元信息（语言、模态、规模、任务类型、benchmark 等），用于筛选与卡片展示。
+
+        **排序（`sort` + `order`）**
+        - `name` / `created_at`：按仓库表字段排序。
+        - `updated_at`（默认）、`size`：按各仓库**版本最后活动时间**排序，即
+          `max(coalesce(dataset_versions_tb.updated_at, created_at))`，无版本行时回退 `dataset_repos.updated_at` / `created_at`；
+          最近有版本创建或更新的数据集靠前。
+        - `downloads`：按仓库表 **`dataset_repos.download_count`** 排序（每次成功签发 **read** 临时 S3 凭证计一次）。
+
+        **筛选**：`is_benchmark`、`task_categories`、`languages`、`modalities`、`size_categories` 基于**最新版本**的 `metadata`；
+        与列表项中的 `isBenchmark`、各维度字段一致。多选语言为交集；任务/模态/规模为并集。
+
+        **列表项 `updated_at`**：有版本时为最新版本的 `updated_at`（空则用 `created_at`）；无版本时为仓库表 `updated_at`。
+
+        **`created_by_me=true`**：仅返回当前用户**至少上传过一个版本**的数据集（版本表 `created_by` 与 Cookie 邮箱一致）；
+        不包含仅创建仓库、从未上传版本的情况。未登录或无法解析邮箱时返回空列表。需携带 Cookie。
+      operationId: listDatasets
+      parameters:
+        - name: Cookie
+          in: header
+          required: false
+          schema:
+            type: string
+          description: 用于 `created_by_me` 解析当前用户邮箱（Compass Cookie）
+        - name: page
+          in: query
+          description: 页码，从 1 开始
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: page_size
+          in: query
+          description: 每页数量，最大 500
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 20
+        - name: search
+          in: query
+          description: 模糊搜索 namespace、repo_name（LIKE）
+          required: false
+          schema:
+            type: string
+        - name: namespace
+          in: query
+          description: 按 namespace 精确过滤
+          required: false
+          schema:
+            type: string
+        - name: repo_source
+          in: query
+          description: 按数据来源过滤，compass=自有，huggingface=HF
+          required: false
+          schema:
+            type: string
+        - name: storage_mode
+          in: query
+          description: 按存储方式过滤，compass_s3=Compass 侧 S3 Parquet；ais_reference=仅 AIS 映射；历史值 local 与 compass_s3 等价
+          required: false
+          schema:
+            type: string
+        - name: is_benchmark
+          in: query
+          description: 为 true 时仅返回 benchmark 数据集（最新版本 metadata.benchmark 非空）
+          required: false
+          schema:
+            type: boolean
+        - name: task_categories
+          in: query
+          description: 任务类型过滤，逗号分隔，如 SFT,Multimodal（OR，与最新版本 metadata 匹配）
+          required: false
+          schema:
+            type: string
+        - name: languages
+          in: query
+          description: 语言过滤，逗号分隔；多语言为交集（须同时包含）
+          required: false
+          schema:
+            type: string
+        - name: modalities
+          in: query
+          description: 模态过滤，逗号分隔，如 Text,Image（OR）
+          required: false
+          schema:
+            type: string
+        - name: size_categories
+          in: query
+          description: 规模分类过滤，逗号分隔，如 1K-10K,10K-100K（OR）
+          required: false
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: 排序字段（见接口说明中的语义）
+          required: false
+          schema:
+            type: string
+            enum:
+              - name
+              - created_at
+              - updated_at
+              - size
+              - downloads
+            default: updated_at
+        - name: order
+          in: query
+          description: 排序方向
+          required: false
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+            default: desc
+        - name: created_by_me
+          in: query
+          description: |
+            为 true 时仅返回当前用户上传过至少一个版本的数据集（版本表 created_by 与 Cookie 邮箱一致）。
+            未登录时返回空列表。
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: 成功返回数据集列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/DatasetListData"
+              example:
+                code: 0
+                message: success
+                data:
+                  total: 150
+                  page: 1
+                  page_size: 20
+                  items:
+                    - id: 1
+                      namespace: nyu-mll
+                      repo_name: glue
+                      description: "GLUE, the General Language Understanding Evaluation benchmark..."
+                      private: false
+                      created_by: user-123
+                      created_at: "2024-01-15T08:30:00.000Z"
+                      updated_at: "2024-06-20T12:00:00.000Z"
+                      download_count: 42
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/web/versions:
+    get:
+      tags:
+        - Datasets
+      summary: 获取数据集版本列表
+      description: 返回指定数据集下各版本的 `version_seq`、提交人、提交时间、客户端版本等（按版本 `created_at` 降序查询）。
+      operationId: getDatasetVersions
+      parameters:
+        - name: namespace
+          in: query
+          description: 数据集命名空间，如 nyu-mll
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          description: 数据集名称，如 glue
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 成功返回版本列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/VersionSeqItem"
+        "404":
+          description: 数据集不存在
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail:
+                    type: object
+                    properties:
+                      code:
+                        type: integer
+                        example: 40401
+                      message:
+                        type: string
+                        example: Dataset not found
+
+  /datasets/web/detail:
+    get:
+      tags:
+        - Datasets
+      summary: 获取数据集详情
+      description: |
+        获取单个数据集的完整信息，包括所有子数据集(subset/config)的描述、features 定义、splits 信息等。
+
+        另返回 **`download_count`**（累计 read 临时 S3 凭证成功次数）及 **`download_users`**
+        （按用户聚合的下载记录：标识、次数、最近时间；基于 `dataset_repo_download_events`，最多 100 人，按最近活动时间降序）。
+      operationId: getDatasetDetail
+      parameters:
+        - name: namespace
+          in: query
+          description: 数据集命名空间，如 `nyu-mll`
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          description: 数据集名称，如 `glue`
+          required: true
+          schema:
+            type: string
+        - name: version_seq
+          in: query
+          description: 版本号，不指定则返回最新版本
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 成功返回数据集详情
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/DatasetDetail"
+              example:
+                code: 0
+                message: success
+                data:
+                  id: 1
+                  namespace: nyu-mll
+                  repo_name: glue
+                  description: "GLUE, the General Language Understanding Evaluation benchmark..."
+                  private: false
+                  created_by: user-123
+                  created_at: "2024-01-15T08:30:00.000Z"
+                  updated_at: "2024-06-20T12:00:00.000Z"
+                  download_count: 42
+                  download_users:
+                    - downloader: user@example.com
+                      download_count: 3
+                      last_download_at: "2024-06-20T12:00:00.000Z"
+                  configs:
+                    - name: default
+                      features:
+                        text:
+                          dtype: string
+                          _type: Value
+                        label:
+                          dtype: int64
+                          _type: ClassLabel
+                          names:
+                            "0": negative
+                            "1": positive
+                      splits:
+                        - name: train
+                          files:
+                            - filename: train-00001.parquet
+                              s3_path: s3://datasets/huggingface/glue/main/default/train/blake3_hash123/train-00001.parquet
+                              content_hash: a1b2c3d4e5f67890123456789abcdef1234567890abcdef1234567890abcdef
+                              size_bytes: 134217728
+                              type: parquet
+                        - name: validation
+                          files:
+                            - filename: validation-00001.parquet
+                              s3_path: s3://datasets/huggingface/glue/main/default/validation/blake3_hash456/validation-00001.parquet
+                              content_hash: b2c3d4e5f67890123456789abcdef1234567890abcdef1234567890abcdefa1
+                              size_bytes: 67108864
+                              type: parquet
+                  stats:
+                    num_configs: 12
+                    total_rows: 1485043
+                    total_dataset_size: 170393600
+                  metadata:
+                    tasks:
+                      - text-classification
+                    sub_tasks:
+                      - acceptability-classification
+                      - natural-language-inference
+                    modalities:
+                      - tabular
+                      - text
+                    formats:
+                      - parquet
+                    languages:
+                      - en
+                    size_category: 1M-10M
+                    tags:
+                      - qa-nli
+                      - coreference-nli
+                    arxiv:
+                      - "1804.07461"
+                    libraries:
+                      - datasets
+                      - pandas
+                    license: other
+                    version: main-v0007
+                  version: main-v0007
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/web/lineage:
+    get:
+      tags:
+        - Datasets
+      summary: 获取数据集血缘图
+      description: |
+        返回目标数据集版本及其所有祖先节点的图结构（DAG），用于前端渲染血缘图。
+        - `version` 不传时默认取该数据集最新版本
+        - `max_depth` 控制向上追溯深度
+      operationId: getDatasetLineage
+      parameters:
+        - name: namespace
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间，如 `nyu-mll`
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集名称，如 `glue`
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 目标版本号；不传则使用最新版本
+        - name: max_depth
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 5
+          description: 向上追溯最大深度
+      responses:
+        "200":
+          description: 成功返回血缘图
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/DatasetLineageData"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/web/pipeline/tree:
+    get:
+      tags:
+        - Datasets
+      summary: 获取 pipeline 代码目录树
+      description: 从 S3 获取 pipeline 代码快照的目录树，供前端展示。
+      operationId: getPipelineTree
+      parameters:
+        - name: pipeline_s3_path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 代码快照 S3 路径，如 s3://pipeline_code/ns/repo/v0001
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 当前目录相对路径，默认为根
+        - name: max_depth
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 6
+            default: 3
+          description: 递归深度
+      responses:
+        "200":
+          description: 成功返回目录树
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          pipeline_s3_path:
+                            type: string
+                          path:
+                            type: string
+                            nullable: true
+                          tree:
+                            type: array
+                            description: 目录/文件节点列表
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "502":
+          description: S3 或上游服务异常
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/web/pipeline/file:
+    get:
+      tags:
+        - Datasets
+      summary: 获取 pipeline 单文件内容
+      description: 从 S3 获取 pipeline 代码快照下单个文件的原始内容。
+      operationId: getPipelineFile
+      parameters:
+        - name: pipeline_s3_path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 代码快照 S3 路径
+        - name: file_path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 文件相对路径，如 main.py
+      responses:
+        "200":
+          description: 成功返回文件内容
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          pipeline_s3_path:
+                            type: string
+                          file_path:
+                            type: string
+                          content:
+                            type: string
+                            description: 文件原始内容
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "502":
+          description: S3 或上游服务异常
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/web/list_rows:
+    get:
+      tags:
+        - Datasets
+      summary: 获取子数据集的数据行
+      description: |
+        获取指定 config（子数据集/subset）下某个 split 的实际数据行，以 JSON 列表形式返回。
+        若当前用户为算法角色（见 `GET /datasets/web/datasets-role`）**且**当前数据集为 **benchmark:compass 类**（如 tags/hf_tags 含 `benchmark:compass`，或 metadata.benchmark 含 `compass` / `benchmark:compass`），
+        服务端强制 `offset=0`、`limit=10`，并在响应 `data.role_limited` 为 `true`。其他数据集不因此限制行数。
+      operationId: getDatasetRows
+      parameters:
+        - name: Cookie
+          in: header
+          required: false
+          schema:
+            type: string
+          description: 用于判定当前用户是否为算法角色，并结合是否为 benchmark:compass 类数据集决定是否限 10 行（Compass Cookie）
+        - name: namespace
+          in: query
+          description: 数据集命名空间，如 `nyu-mll`
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          description: 数据集名称，如 `glue`
+          required: true
+          schema:
+            type: string
+        - name: subset
+          in: query
+          description: 子数据集名称（subset），如 `ax`, `cola`, `mnli`
+          required: true
+          schema:
+            type: string
+        - name: split
+          in: query
+          description: 数据分片名称，如 `train`, `test`, `validation`
+          required: true
+          schema:
+            type: string
+        - name: offset
+          in: query
+          description: 起始偏移量（从 0 开始）
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          description: 返回行数，最大 1000
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        "200":
+          description: 成功返回数据行
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/DatasetRowsData"
+              example:
+                code: 0
+                message: success
+                data:
+                  config: ax
+                  split: test
+                  offset: 0
+                  limit: 100
+                  total_rows: 1104
+                  features:
+                    premise:
+                      dtype: string
+                      _type: Value
+                    hypothesis:
+                      dtype: string
+                      _type: Value
+                    label:
+                      names:
+                        - entailment
+                        - neutral
+                        - contradiction
+                      _type: ClassLabel
+                    idx:
+                      dtype: int32
+                      _type: Value
+                  rows:
+                    - premise: The cat sat on the mat.
+                      hypothesis: The cat did not sit on the mat.
+                      label: -1
+                      idx: 0
+                    - premise: The cat did not sit on the mat.
+                      hypothesis: The cat sat on the mat.
+                      label: -1
+                      idx: 1
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ==================== Config / Split 查询 API ====================
+  /datasets/get_dataset_config_info:
+    get:
+      tags:
+        - Datasets
+      summary: 获取指定 config 的配置信息
+      description: |
+        根据 path（namespace/repo）和 config_name 获取该 config 的完整信息，
+        包括 description、features、splits（含 name、num_bytes、num_rows 等）、metadata 与 version_seq。
+        版本由 revision 指定，不传则使用默认版本。
+        Bearer 为 **algorithm 角色**且该版本为 **benchmark:compass 类评测集**时，splits 中不返回 `data_files`，并可能带 `download_disabled`。
+      operationId: getDatasetConfigInfo
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集路径，格式为 namespace/repo，如 nyu-mll/glue
+        - name: config_name
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 配置名称（子数据集名），如 default、ax、cola
+        - name: revision
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 版本号，如 main-v0001；不传则使用默认版本
+      responses:
+        "200":
+          description: 成功返回 config 配置信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetConfigInfoResponse"
+        "400":
+          description: path 格式错误（需 namespace/repo）
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: 数据集、版本或 config 不存在
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/get_dataset_config_names:
+    get:
+      tags:
+        - Datasets
+      summary: 获取 config 名称列表
+      description: |
+        根据 path 获取该数据集当前版本下所有 config（子数据集）的名称列表。
+        版本由 revision 指定，不传则使用默认版本。
+      operationId: getDatasetConfigNames
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集路径，格式为 namespace/repo
+        - name: revision
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 版本号；不传则使用默认版本
+      responses:
+        "200":
+          description: 成功返回 config 名称列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetConfigNamesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: 数据集或版本不存在
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/get_dataset_default_config_name:
+    get:
+      tags:
+        - Datasets
+      summary: 获取默认 config 名称
+      description: |
+        根据 path 获取该数据集当前版本的默认 config 名称（all_configs 中第一个 config 的 name）。
+        版本由 revision 指定，不传则使用默认版本。
+      operationId: getDatasetDefaultConfigName
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集路径，格式为 namespace/repo
+        - name: revision
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 版本号；不传则使用默认版本
+      responses:
+        "200":
+          description: 成功返回默认 config 名称
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetDefaultConfigNameResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: 数据集或版本不存在
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /datasets/get_dataset_split_names:
+    get:
+      tags:
+        - Datasets
+      summary: 获取 split 名称列表
+      description: |
+        根据 path 和可选 config_name 获取该 config 下所有 split 的名称列表（如 train、validation、test）。
+        若不传 config_name，则使用默认 config（第一个）。版本由 revision 指定，不传则使用默认版本。
+      operationId: getDatasetSplitNames
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 数据集路径，格式为 namespace/repo
+        - name: config_name
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 配置名称；不传则使用默认 config
+        - name: revision
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 版本号；不传则使用默认版本
+      responses:
+        "200":
+          description: 成功返回 split 名称列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetSplitNamesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: 数据集、版本或 config 不存在
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 签发 datasets 桶 USS 临时凭证（SDK 读/写 S3）
+  /datasets/{namespace}/{repo}/s3/temporary-credentials:
+    post:
+      tags:
+        - Datasets
+      summary: 签发 S3 临时凭证
+      description: |
+        按 USS（Generate Temporary Credentials）规则签发临时 AK/SK（如 `tk` 前缀访问密钥）；
+        `read` / `write` 对应不同 permission 位。客户端 SDK 应调用本接口而非配置静态 S3 密钥。
+
+        - **`purpose=read`**：成功返回后，服务端将该仓库 **`dataset_repos.download_count` 加 1**，并写入 **`dataset_repo_download_events`**
+         （`downloader` 为 Token 解析出的 `requestor`，缺失则为 `unknown`）。
+        - **`purpose=write`**：必须提供非空 **`branch`**（与上传任务分支一致）。
+        - **算法角色 + 评测集**：返回 **403**，禁止签发读/写临时凭证（非评测集可正常签发）。
+
+        **响应体**为凭据字段的 JSON 对象（**无**统一外层 `code` / `message`），与 `S3TemporaryCredentialsResponse` 一致。
+      operationId: createS3TemporaryCredentials
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称（仓库名）
+        - name: Authorization
+          in: header
+          required: true
+          schema:
+            type: string
+            example: "Bearer <api_key>"
+          description: Bearer token（如 `COMPASS_ADMIN_API_KEY`），必填；鉴权及 read 场景记录下载者
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/S3TemporaryCredentialsRequest"
+            examples:
+              read:
+                summary: 读凭证（拉取 parquet 等）
+                value:
+                  purpose: read
+              write:
+                summary: 写凭证
+                value:
+                  purpose: write
+                  branch: main
+      responses:
+        "200":
+          description: 签发成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/S3TemporaryCredentialsResponse"
+        "400":
+          description: 参数不合法（如 `purpose=write` 时缺少或非空校验失败 `branch`、path 段非法）
+        "403":
+          description: 当前 Token 为 algorithm 角色且目标为 benchmark:compass 类评测集时禁止签发
+        "503":
+          description: USS 临时凭证签发失败
+
+  # ==================== 数据集上传 API ====================
+  # 创建版本上传任务（检查 repo、创建 version_upload_tasks 与 file_upload_tasks，文件去重后返回需上传列表）
+  /datasets/{namespace}/{repo}/uploads:
+    post:
+      tags:
+        - Datasets
+      summary: 创建上传任务
+      description: |
+        创建版本上传任务。服务端检查或创建仓库，查询同一 repo_id 和 branch 的最新版本后生成 version_seq（格式 {branch}-v{自增序列号}），
+        在 version_upload_tasks 创建任务（pending），为每个文件在 file_upload_tasks 创建记录；
+        查询 data_files 表对 content_hash 去重，已存在的文件标记为 skipped 并返回已有 s3_path，不存在的返回 pending 供客户端上传。
+      operationId: createUploadTask
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称（仓库名）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUploadTaskRequest"
+      responses:
+        "200":
+          description: 创建成功，返回任务 ID 与文件任务列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateUploadTaskResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: 仓库创建失败或未找到（如 create 返回空）
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 查询版本上传任务状态及文件任务统计
+  /datasets/{namespace}/{repo}/uploads/{task_id}:
+    get:
+      tags:
+        - Datasets
+      summary: 查询上传任务状态
+      description: |
+        查询版本上传任务（version_upload_tasks）状态及文件任务统计，用于轮询或展示进度。
+      operationId: getUploadTask
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: integer
+          description: 版本上传任务 ID
+      responses:
+        "200":
+          description: 任务详情与统计
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadTaskResponse"
+        "404":
+          description: 上传任务不存在
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 完成上传：提交单个 config 元数据，服务端合并 all_configs 并创建新版本
+  /datasets/{namespace}/{repo}/uploads/{task_id}/complete:
+    post:
+      tags:
+        - Datasets
+      summary: 完成上传
+      description: |
+        完成上传任务并写入元数据。客户端上传的元数据只包含一个 config（name、features、splits），
+        每个 split 需含 name、files 及 num_rows（该 split 行数，由客户端如 Dataset.num_rows 提供）；
+        不包含 dataset 级别的 metadata（由服务端单独管理）。
+        服务端根据同一 repo_id 和 branch 的最新版本合并 all_configs（若指定 split_name 则只替换该 config 下对应 split，否则替换整个 config 或新增）；
+        合并时各 split 的 num_rows 一并写入，并汇总所有 config/split 的 num_rows 写入该版本的 metadata.num_rows。
+        仅当合并结果与上一版本不同（或不存在上一版本）时才创建新版本；否则返回 400 "No data update, no need to create a new version."。
+        若请求头带 Authorization: Bearer {token}，服务端会查 ds_compass_auth_tab 得到 requestor 写入 version.created_by。
+      operationId: completeUpload
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: integer
+          description: 版本上传任务 ID（version_upload_tasks.id）
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+            example: "Bearer <api_key>"
+          description: 可选。Bearer token，用于写入 version.created_by
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadCompleteRequest"
+      responses:
+        "200":
+          description: 上传完成，返回任务与版本号
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadCompleteResponse"
+        "400":
+          description: 无数据更新（合并后 all_configs 与上一版本完全相同）。响应体含 error 或 message "No data update, no need to create a new version."，供 SDK 抛出 CompassNoDataUpdateError。
+        "404":
+          description: 上传任务不存在
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 上传数据集 pipeline 代码（ZIP）到 S3
+  /datasets/{namespace}/{repo}/upload_code:
+    post:
+      tags:
+        - Datasets
+      summary: 上传数据集代码
+      description: |
+        上传数据集 pipeline 代码（ZIP，如 main.py、ops/、requirements.txt）到 S3。
+        表单需提供 version（version_seq）与 file（ZIP 文件）。可选 Header Authorization Bearer 作为上传者标识。
+      operationId: uploadDatasetCode
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称（仓库名）
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+            example: "Bearer <token>"
+          description: 可选。上传者标识
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - version
+                - file
+              properties:
+                version:
+                  type: string
+                  description: 版本号（version_seq），如 main-v0001
+                file:
+                  type: string
+                  format: binary
+                  description: ZIP 文件
+      responses:
+        "200":
+          description: 上传成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - dataset_name
+                  - message
+                  - commit_id
+                  - branch
+                properties:
+                  dataset_name:
+                    type: string
+                    example: "nyu-mll/glue"
+                  message:
+                    type: string
+                    example: "Dataset code uploaded to S3 successfully"
+                  commit_id:
+                    type: string
+                    description: S3 上传得到的标识
+                  branch:
+                    type: string
+                    example: "s3"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 用户手动触发「同步到 AIS」（参见《与ais同步数据集方案》§1.4）
+  /datasets/{namespace}/{repo}/versions/{version_seq}/sync-to-ais:
+    post:
+      tags:
+        - Datasets
+      summary: 手动触发同步到 AIS
+      description: |
+        **用途**：对指定上传任务触发一次「同步到 AIS」异步任务，同步到**指定 AIS project**。
+
+        **入参**：路径参数 namespace、repo、version_seq（后端据此解析 repo_id，在 version_upload_tasks 中查找上传任务）；请求体 **project_id**（必填，本次同步目标 AIS project，见 3.1 节：LLM=123、MUG=100290）。
+
+        **校验**：该上传任务存在且 status=success；project_id 为允许的 AIS project；可选校验当前用户有权限操作该 repo/版本及该 project。
+
+        **行为**：使用入参 **project_id** 作为本次同步目标（不使用 token 表的 ais_project_id），投递与自动触发相同的异步任务（同一队列、同一 Worker）；Worker 按该 project_id 查/建 ds_ais_repo_mapping、ds_ais_version_commit_mapping 并更新状态。返回 200 表示已接受触发。
+
+        **幂等**：可对同一任务、同一 project_id 多次触发；每次重新投递，Worker 侧按映射表判重，避免 AIS 侧重复创建 dataset/commit。
+
+        **重试**：若 commit 映射（ds_ais_version_commit_mapping）已存在且状态为 failed，支持重新触发同步任务进行重试（接口会将该映射状态置为 pending 并重新投递）。
+
+        **前端**：用户点击「同步到 AIS」后选择目标 AIS project 再调用本接口；成功后可轮询 **ds_ais_version_commit_mapping** 的 ais_sync_status、ais_sync_progress（按 repo_id、version_seq、project_id 过滤）查看同步状态。
+      operationId: triggerSyncToAIS
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间，后端据此与 repo 解析 repo_id
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称（仓库名）
+        - name: version_seq
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 版本号（如 main-v0001），对应 version_upload_tasks.version_seq
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - project_id
+              properties:
+                project_id:
+                  type: integer
+                  format: int64
+                  description: 本次同步目标 AIS project ID，必填。LLM=123，MUG=100290（见方案文档 3.1 节）
+                  example: 123
+      responses:
+        "200":
+          description: 已接受触发，任务已投递；同步状态请查 ds_ais_version_commit_mapping（按 repo_id、version_seq、project_id 过滤）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "Sync to AIS triggered; task is pending."
+                  task_id:
+                    type: integer
+                    format: int64
+                    description: 版本上传任务 ID（version_upload_tasks.id）
+                  version_seq:
+                    type: string
+                    description: 版本号
+                  project_id:
+                    type: integer
+                    format: int64
+                    description: 本次同步目标 AIS project ID（与请求体一致）
+        "400":
+          description: 上传任务未成功（status 非 success）或 project_id 非法，无法触发同步
+        "404":
+          description: 数据集或该版本的上传任务不存在
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 轮询获取版本同步状态与进度（参见《与ais同步数据集方案》§1.5）
+  /datasets/{namespace}/{repo}/versions/{version_seq}/sync-status:
+    get:
+      tags:
+        - Datasets
+      summary: 轮询获取版本同步状态与进度
+      description: |
+        **用途**：根据 namespace、repo、version_seq（及可选的 project_id）查询 **ds_ais_version_commit_mapping**，返回该版本在各 AIS project 下的同步任务状态与进度，供前端轮询或刷新展示。
+
+        **入参**：路径 namespace、repo、version_seq（后端解析 repo_id）；query **project_id**（可选）。不传 project_id 时返回该版本在**所有**已存在映射的 AIS project 下的同步记录列表；传则只返回该 project_id 对应的一条（若尚无同步记录则返回占位单条，状态为 pending，不报错）。
+
+        **数据来源**：查询 ds_ais_version_commit_mapping，条件为 repo_id + version_seq；若带 project_id 则通过 ds_ais_repo_mapping 关联过滤 ais_project_id = project_id。
+
+        **轮询建议**：前端在触发同步后可按固定间隔（如 2–5 秒）调用本接口，直到 ais_sync_status 为 success、failed 或 skipped 后停止；可结合 ais_sync_progress 展示进度条。
+      operationId: getVersionSyncStatus
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集命名空间
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 数据集名称（仓库名）
+        - name: version_seq
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 版本号（如 main-v0001）
+        - name: project_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          description: AIS 项目 ID（可选）。不传返回该版本在所有 project 下的同步记录列表；传则只返回该 project 的一条记录
+      responses:
+        "200":
+          description: 成功返回同步状态。传 project_id 时返回单条（无记录时返回占位单条 status=pending）；未传时返回列表。AIS commit 详情页 URL 见「数据集详情」接口的 ais_sync_urls。
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/AisSyncStatusItem"
+                  - type: array
+                    description: project_id 未传时，该版本在各 AIS project 下的同步记录列表
+                    items:
+                      $ref: "#/components/schemas/AisSyncStatusItem"
+        "404":
+          description: 数据集不存在（namespace/repo 无法解析到 repo_id）
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 推送 ais_reference：同步版本表 + AIS dataset/commit + compass_admin 映射（需 Bearer Token）
+  /datasets/push-ais-reference:
+    post:
+      tags:
+        - Datasets
+      summary: 推送 ais_reference 数据集
+      description: |
+        若 Compass 尚无该 **namespace/repo** 的 **dataset_repos** 行则自动创建；**每次请求在 dataset_versions_tb 同步写入（或更新）本 push 对应的版本行**，随后在 AIS 创建 dataset（若尚无 **ds_ais_repo_mapping**）与 commit（**datasetDir** = 请求体 **datasource_path**），
+        写入 **ds_ais_version_commit_mapping**、版本 **metadata.ais_commit_url**，并将仓库 **storage_mode** 置为 **ais_reference**。若已有 **ds_ais_repo_mapping** 则不再调用 AIS create_dataset，仅更新路径并在**本请求内**调用 **create_commit**、记录返回的 **commit id**（**不轮询** AIS commit 状态；失败返回 400）。
+
+        **与 Parquet 上传互斥**：已存在且 **storage_mode** 为 **compass_s3** 或历史 **local** 的仓库不可调用本接口（须继续走上传或换仓库路径）；**storage_mode=ais_reference** 的仓库不可使用 **POST …/uploads**（Parquet / compass_push_to_hub）。
+
+        **鉴权**：`Authorization: Bearer <api_key>`（与上传 SDK 相同）。
+
+        **ais_project_id**：请求体可省略，省略时使用 Token 在 **ds_compass_auth_tab** 上绑定的 **ais_project_id**；二者皆无时返回 400。
+
+        **repo_id**（字符串）：`namespace/repo_name`，或仅 `repo_name`。仅仓库名时，namespace 由 Token 绑定 AIS 项目展示名推导 slug；Token 无绑定时为 **compass**。
+
+        **version_seq**：不由客户端传入；服务端按 **main** 分支与已有 **dataset_versions_tb** 记录自增生成（与创建上传任务逻辑一致）。
+
+        **dsid**：不由客户端传入；服务端调用 AIS **GET …/datasource?projectId=** 拉取 Data Access 列表，按 **datasource_path** 与列表项 **path** 做**最长前缀匹配**解析 **dsid**；无匹配时 400，提示先在 AIS 创建覆盖该路径的 Data Access。响应 **data.ais_data_access_id** 为解析结果。
+
+        **同步**：**dataset_versions_tb**、**create_dataset**、**create_commit** 均在**本 HTTP 请求**内完成；成功时响应 **data.ais_commit_id** 为 AIS 返回的 commit id（服务端不轮询 AIS 侧 commit 任务进度）。
+
+        仓库 **namespace** 须与本次 **ais_project_id** 对应 **compass_ais_project** 展示名推导的 slug 一致。
+      operationId: pushAisReference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushAisReferenceRequest"
+      responses:
+        "200":
+          description: 推送成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PushAisReferenceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: 缺少或非法 Bearer Token
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 校验白名单：根据 Cookie 校验请求方是否在管理白名单内
+  /auth/whitelist/validate:
+    get:
+      tags:
+        - Auth
+      summary: 校验白名单
+      description: |
+        根据请求头中的 Cookie 解析用户身份，校验该用户是否在 Token 管理白名单内。
+        仅白名单内用户可调用创建/删除 Token、获取 Token 列表等接口。
+      operationId: validateAuthWhitelist
+      parameters:
+        - name: Cookie
+          in: header
+          required: true
+          schema:
+            type: string
+          description: 浏览器 Cookie，用于解析用户身份并校验白名单
+      responses:
+        "200":
+          description: 校验通过，当前用户在白名单内
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          allowed:
+                            type: boolean
+                            description: 是否在白名单内
+                            example: true
+        "401":
+          description: 缺少 Cookie 或根据 Cookie 无法解析用户身份
+        "403":
+          description: 校验未通过，当前用户不在白名单内
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 获取当前用户的 Token 列表（ds_compass_auth_tab，根据 Cookie 解析用户）
+  /auth/tokens:
+    get:
+      tags:
+        - Auth
+      summary: 获取用户 Token 列表
+      description: |
+        根据请求头 Cookie 解析当前用户身份，查询 ds_compass_auth_tab 中该用户（requestor）的 Token 列表（含 api_key）。
+        用于展示与管理（创建、删除）。
+      operationId: listAuthTokens
+      parameters:
+        - name: Cookie
+          in: header
+          required: true
+          schema:
+            type: string
+          description: 浏览器 Cookie，用于解析当前用户身份并筛选该用户的 Token 列表
+      responses:
+        "200":
+          description: 成功返回 Token 列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        description: Token 列表（含 api_key）
+                        items:
+                          $ref: "#/components/schemas/AuthTokenListItem"
+        "401":
+          description: 缺少 Cookie 或根据 Cookie 无法解析用户身份
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      tags:
+        - Auth
+      summary: 创建 Token
+      description: |
+        在 ds_compass_auth_tab 中创建一条鉴权记录。服务端生成 api_key，status_flag 初始为启用（如 "1"）。
+        请求方需在白名单内（可先调用校验白名单接口）；requestor 由服务端根据请求头 Cookie 解析得到，无需入参。
+      operationId: createAuthToken
+      parameters:
+        - name: Cookie
+          in: header
+          required: true
+          schema:
+            type: string
+          description: 浏览器 Cookie，用于解析创建者身份并写入 ds_compass_auth_tab.requestor
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAuthTokenRequest"
+      responses:
+        "200":
+          description: 创建成功，返回 token 信息（api_key 仅在此处返回一次，请妥善保存）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/CreateAuthTokenResponse"
+        "401":
+          description: 缺少 Cookie 或根据 Cookie 无法解析用户身份
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # 删除 Token（软删除，更新 status_flag 为禁用）
+  /auth/tokens/{id}:
+    delete:
+      tags:
+        - Auth
+      summary: 删除 Token
+      description: |
+        软删除指定 Token：将 ds_compass_auth_tab 中该记录的 status_flag 更新为禁用（如 "0"），不物理删除。
+        删除后该 token 将无法用于鉴权。
+      operationId: deleteAuthToken
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+          description: Token 主键 ID（ds_compass_auth_tab.id）
+        - name: Cookie
+          in: header
+          required: true
+          schema:
+            type: string
+          description: 浏览器 Cookie，用于解析当前用户身份；仅允许删除本人创建的 Token
+      responses:
+        "200":
+          description: 软删除成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BaseResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        description: 可选，软删除后的记录摘要
+                        properties:
+                          id:
+                            type: integer
+                            format: int64
+                            description: Token ID
+                          status_flag:
+                            type: string
+                            description: 更新后的状态（禁用）
+                            example: "0"
+        "401":
+          description: 缺少 Cookie 或根据 Cookie 无法解析用户身份
+        "403":
+          description: 非本人创建的 Token，无权删除
+        "404":
+          description: Token 不存在
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  schemas:
+    # ==================== 通用响应结构 ====================
+    BaseResponse:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: integer
+          description: 业务状态码，0 表示成功
+          examples:
+            - 0
+        message:
+          type: string
+          description: 状态描述信息
+          examples:
+            - success
+
+    ErrorResponse:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: integer
+          description: 业务错误码
+        message:
+          type: string
+          description: 错误描述信息
+        details:
+          description: 可选的错误详情
+          oneOf:
+            - type: "null"
+            - type: array
+              items:
+                $ref: "#/components/schemas/ValidationDetail"
+            - type: object
+
+    ValidationErrorResponse:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: integer
+          description: 业务错误码
+          examples:
+            - 40001
+        message:
+          type: string
+          description: 错误描述
+          examples:
+            - Validation failed
+        details:
+          type: array
+          description: 校验失败的字段详情列表
+          items:
+            $ref: "#/components/schemas/ValidationDetail"
+
+    ValidationDetail:
+      type: object
+      required:
+        - field
+        - message
+      properties:
+        field:
+          type: string
+          description: 校验失败的字段名
+          examples:
+            - size_category
+        message:
+          type: string
+          description: 校验失败的具体原因
+          examples:
+            - "Invalid value 'huge'. Must be one of: <1K, 1K-10K, 10K-100K, 100K-1M, 1M-10M, 10M+"
+
+    # ==================== Auth Token（ds_compass_auth_tab）====================
+    CreateAuthTokenRequest:
+      type: object
+      description: 创建 Token 请求体；requestor 由服务端根据 Cookie 解析，无需传入；ais_project_id 用于同步到 AIS 时确定目标项目，不传时默认 0（未绑定）
+      properties:
+        name:
+          type: string
+          maxLength: 255
+          description: 展示名称（如 key 描述），对应 ds_compass_auth_tab.name，可选
+          example: "CI token for dataset upload"
+        ais_project_id:
+          type: integer
+          format: int64
+          description: AIS 项目 ID，同步到 AIS 时使用。LLM=123，MUG=100290；不传默认 0，表示未绑定
+          default: 0
+          example: 123
+
+    CreateAuthTokenResponse:
+      type: object
+      description: 创建 Token 成功后的返回；api_key 仅在此接口返回一次
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 主键 ID，ds_compass_auth_tab.id
+        requestor:
+          type: string
+          description: 创建者邮箱
+        name:
+          type: string
+          nullable: true
+          description: 展示名称
+        ais_project_id:
+          type: integer
+          format: int64
+          description: AIS 项目 ID，同步到 AIS 时使用
+        status_flag:
+          type: string
+          description: 状态（如 1=启用）
+          example: "1"
+        api_key:
+          type: string
+          description: API Key，仅创建时返回，请妥善保存
+        ctime:
+          type: string
+          format: date-time
+          description: 创建时间
+
+    AuthTokenListItem:
+      type: object
+      description: Token 列表项（含 api_key，用于列表与管理）
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 主键 ID，ds_compass_auth_tab.id
+        requestor:
+          type: string
+          description: 创建者邮箱
+        name:
+          type: string
+          nullable: true
+          description: 展示名称
+        ais_project_id:
+          type: integer
+          format: int64
+          description: AIS 项目 ID，同步到 AIS 时使用
+        status_flag:
+          type: string
+          description: 状态（如 0=禁用, 1=启用）
+        api_key:
+          type: string
+          description: API Key，ds_compass_auth_tab.api_key
+        ctime:
+          type: string
+          format: date-time
+          description: 创建时间
+        mtime:
+          type: string
+          format: date-time
+          description: 更新时间
+        last_used_at:
+          type: integer
+          format: int64
+          nullable: true
+          description: 最后使用时间（Unix 时间戳），ds_compass_auth_tab.last_used_at
+
+    # ==================== Config / Split 查询 API 响应 ====================
+    DatasetConfigInfoResponse:
+      type: object
+      description: 获取指定 config 配置信息的响应（get_dataset_config_info）
+      properties:
+        description:
+          type: string
+          description: config 描述
+        features:
+          type: object
+          description: 列定义（features schema）
+        splits:
+          type: array
+          description: split 列表，每项含 name、num_bytes、num_rows、data_files 等
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              num_bytes:
+                type: integer
+              num_rows:
+                type: integer
+              data_files:
+                type: array
+                description: 该 split 下的数据文件列表
+                items:
+                  type: object
+                  properties:
+                    filename:
+                      type: string
+                    s3_path:
+                      type: string
+                      description: S3 完整路径
+                    content_hash:
+                      type: string
+                      description: Blake3 64 字符 hex
+                    size_bytes:
+                      type: integer
+                    type:
+                      type: string
+                      description: 文件类型，如 parquet、csv、json
+        metadata:
+          type: object
+          description: 数据集级别元信息（来自 version metadata）
+        version_seq:
+          type: string
+          description: 版本号
+
+    DatasetConfigNamesResponse:
+      type: object
+      description: 获取 config 名称列表的响应（get_dataset_config_names）
+      properties:
+        config_names:
+          type: array
+          items:
+            type: string
+          description: 所有 config 名称列表
+        version_seq:
+          type: string
+
+    DatasetDefaultConfigNameResponse:
+      type: object
+      description: 获取默认 config 名称的响应（get_dataset_default_config_name）
+      properties:
+        config_name:
+          type:
+            - string
+            - "null"
+          description: 默认 config 名称（all_configs 第一项）
+        version_seq:
+          type: string
+
+    DatasetSplitNamesResponse:
+      type: object
+      description: 获取 split 名称列表的响应（get_dataset_split_names）
+      properties:
+        split_names:
+          type: array
+          items:
+            type: string
+          description: 该 config 下所有 split 名称，如 train、validation、test
+        version_seq:
+          type: string
+
+    VersionSeqItem:
+      type: object
+      description: 单个版本摘要（版本表字段）
+      required:
+        - version_seq
+      properties:
+        version_seq:
+          type: string
+          description: 版本号
+        created_by:
+          type: ["string", "null"]
+          description: 提交人（版本表 created_by）
+        created_at:
+          type: ["string", "null"]
+          format: date-time
+          description: 提交时间（版本表 created_at）
+        client_version:
+          type: ["string", "null"]
+          description: 创建该版本时使用的客户端/SDK 版本
+
+    DatasetsRoleData:
+      type: object
+      required:
+        - role
+      properties:
+        role:
+          type: string
+          enum:
+            - full
+            - algorithm
+          description: full=完整权限；algorithm=算法角色（对 benchmark:compass 类评测集限制预览与下载）
+
+    DatasetsRoleResponse:
+      allOf:
+        - $ref: "#/components/schemas/BaseResponse"
+        - type: object
+          properties:
+            data:
+              $ref: "#/components/schemas/DatasetsRoleData"
+
+    # ==================== 数据集列表 ====================
+    DatasetListData:
+      type: object
+      required:
+        - total
+        - page
+        - page_size
+        - items
+      properties:
+        total:
+          type: integer
+          description: 数据集总数
+        page:
+          type: integer
+          description: 当前页码
+        page_size:
+          type: integer
+          description: 每页数量
+        items:
+          type: array
+          description: 数据集列表
+          items:
+            $ref: "#/components/schemas/DatasetRepo"
+
+    DatasetRepo:
+      type: object
+      description: 数据集仓库信息 - 与 dataset_repos 表字段对应
+      required:
+        - id
+        - namespace
+        - repo_name
+      properties:
+        id:
+          type: integer
+          description: 数据集 ID
+        namespace:
+          type: string
+          description: 数据集命名空间
+        repo_name:
+          type: string
+          description: 仓库名（数据集名）
+        description:
+          type:
+            - string
+            - "null"
+          description: 数据集描述
+        private:
+          type: boolean
+          description: 是否为私有仓库
+          default: false
+        created_by:
+          type:
+            - string
+            - "null"
+          description: 创建者ID
+        created_at:
+          type: string
+          format: date-time
+          description: 创建时间
+        updated_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: |
+            列表接口：有版本时为最新版本的 updated_at（空则用 created_at）；无版本时为仓库表 updated_at。
+        repo_source:
+          type:
+            - string
+            - "null"
+          description: 数据来源，compass=自有，huggingface=HF
+        storage_mode:
+          type:
+            - string
+            - "null"
+          description: dataset_repos.storage_mode 原样返回；常见 compass_s3、ais_reference、local 等；未设置或仅空白时为 null
+        schema_format:
+          type: ["string", "null"]
+          description: 最新版本的 schema 格式，如 openai、llamafactory_sharegpt 等
+        version_seqs:
+          type: array
+          items:
+            $ref: "#/components/schemas/VersionSeqItem"
+          description: 列表页通常仅含最新一条版本摘要；完整历史见 GET /datasets/web/versions
+          default: []
+        isBenchmark:
+          type: boolean
+          description: 是否为 benchmark 数据集；由该数据集最新版本的 metadata.benchmark 判断，存在且非空字符串、非空数组时为 true
+          default: false
+        task_categories:
+          type: ["array", "null"]
+          items:
+            type: string
+          description: 最新版本 metadata.task_categories，供筛选展示
+        language:
+          type: ["array", "null"]
+          items:
+            type: string
+          description: 最新版本 metadata.language，供筛选展示
+        size_categories:
+          type: ["array", "null"]
+          items:
+            type: string
+          description: 最新版本 metadata.size_categories，供筛选展示
+        modalities:
+          type: ["array", "null"]
+          items:
+            type: string
+          description: 最新版本 metadata.modalities，供筛选展示
+        download_count:
+          type: integer
+          format: int64
+          default: 0
+          description: 累计下载次数，对应 dataset_repos.download_count（每次成功签发 read 临时 S3 凭证 +1）
+
+    DatasetDownloaderInfo:
+      type: object
+      description: 详情接口中按用户聚合的 SDK 读凭证下载统计
+      required:
+        - downloader
+        - download_count
+        - last_download_at
+      properties:
+        downloader:
+          type: string
+          description: 下载者标识，来自鉴权 Token 的 requestor（缺省记录为 unknown）
+        download_count:
+          type: integer
+          format: int64
+          description: 该用户对当前仓库成功申请 read 临时 S3 凭证的累计次数
+        last_download_at:
+          type: string
+          format: date-time
+          description: 该用户最近一次触发 read 凭证的时间
+
+    # ==================== 数据集详情 ====================
+    DatasetDetail:
+      type: object
+      description: 数据集完整详情
+      required:
+        - id
+        - namespace
+        - repo_name
+        - configs
+      properties:
+        id:
+          type: integer
+          description: 数据集 ID
+        namespace:
+          type: string
+          description: 数据集命名空间
+        repo_name:
+          type: string
+          description: 仓库名（数据集名）
+        description:
+          type:
+            - string
+            - "null"
+          description: 数据集描述
+        private:
+          type: boolean
+          description: 是否为私有仓库
+          default: false
+        created_by:
+          type:
+            - string
+            - "null"
+          description: 创建者ID
+        created_at:
+          type: string
+          format: date-time
+          description: 创建时间
+        updated_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 更新时间
+        repo_source:
+          type:
+            - string
+            - "null"
+          description: 数据来源 compass / huggingface
+        storage_mode:
+          type:
+            - string
+            - "null"
+          description: dataset_repos.storage_mode 原样返回；常见 compass_s3、ais_reference、local 等；未设置或仅空白时为 null
+        configs:
+          type: array
+          description: 子数据集（config/subset）列表
+          items:
+            $ref: "#/components/schemas/DatasetConfig"
+        stats:
+          $ref: "#/components/schemas/DatasetStats"
+        metadata:
+          $ref: "#/components/schemas/DatasetMetadata"
+          description: 数据资产管理平台 portal 上的数据集额外信息
+        version:
+          type:
+            - string
+            - "null"
+          description: 当前版本号
+        pipeline_s3_path:
+          type:
+            - string
+            - "null"
+          description: 代码快照 S3 路径，如 s3://pipeline_code/{dataset_name}/{version}
+        schema_format:
+          type:
+            - string
+            - "null"
+          description: 数据集 schema 格式，如 openai、claude、gemini、llamafactory_sharegpt 等（当前版本）
+        ais_sync_urls:
+          type: array
+          description: 各 project 下当前版本的 AIS commit 详情页 URL。storage_mode=compass_s3 时需同步 success；storage_mode=ais_reference 时有有效 commit id 即返回。无则空列表。
+          items:
+            $ref: "#/components/schemas/AisSyncUrlItem"
+        ais_dataset_urls:
+          type: array
+          description: 仓库在 AIS 上的数据集（did）详情页链接，来自 compass_admin_ais_repo_mapping，按 project
+          items:
+            $ref: "#/components/schemas/AisDatasetUrlItem"
+          default: []
+        download_count:
+          type: integer
+          format: int64
+          default: 0
+          description: 累计下载次数（dataset_repos.download_count；每次成功 read 临时 S3 凭证 +1）
+        download_users:
+          type: array
+          description: 曾通过 SDK 触发 read 凭证的用户聚合列表，按最近活动时间降序，最多 100 条
+          items:
+            $ref: "#/components/schemas/DatasetDownloaderInfo"
+          default: []
+
+    AisSyncUrlItem:
+      type: object
+      description: 该版本在 AIS 上的 commit 详情页链接（按 project 维度）
+      properties:
+        ais_project_id:
+          type: integer
+          format: int64
+          description: AIS 项目 ID
+        url:
+          type: string
+          description: AIS commit 详情页 URL，格式如 https://ais.mlp.shopee.io/projects/data/dataset/commit/detail?commitId=xxx&did=xxx&projectId=xxx&tab=basic-information
+        ais_commit_id:
+          type:
+            - string
+            - "null"
+          description: AIS 侧 commit id，与 URL 中 commitId 一致
+
+    AisDatasetUrlItem:
+      type: object
+      description: 仓库在 AIS 上的数据集入口（did），与 compass_admin_ais_repo_mapping 一致
+      properties:
+        ais_project_id:
+          type: integer
+          format: int64
+        ais_dataset_id:
+          type: integer
+          format: int64
+        url:
+          type: string
+          description: AIS 数据集详情页 URL（与 ais_cli_host 拼接，路径为 /projects/data/dataset/detail?did=...&projectId=...）
+        datasource_path:
+          type:
+            - string
+            - "null"
+          description: AIS 数据集数据源路径（如 hdfs://…），对应表字段 datasource_path
+
+    DatasetLineageData:
+      type: object
+      required:
+        - target_node_id
+        - nodes
+        - edges
+        - stats
+      properties:
+        target_node_id:
+          type: string
+          description: 目标数据集版本节点 ID
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/LineageNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/LineageEdge"
+        stats:
+          $ref: "#/components/schemas/LineageStats"
+
+    LineageNode:
+      type: object
+      required:
+        - id
+        - node_type
+        - label
+      properties:
+        id:
+          type: string
+        node_type:
+          type: string
+          description: 节点类型（target/internal/external）
+        label:
+          type: string
+        namespace:
+          type:
+            - string
+            - "null"
+        repo_name:
+          type:
+            - string
+            - "null"
+        version:
+          type:
+            - string
+            - "null"
+        metadata:
+          type:
+            - object
+            - "null"
+          additionalProperties: true
+
+    LineageEdge:
+      type: object
+      required:
+        - source
+        - target
+        - relation
+      properties:
+        source:
+          type: string
+        target:
+          type: string
+        relation:
+          type: string
+          default: parent
+
+    LineageStats:
+      type: object
+      required:
+        - node_count
+        - edge_count
+        - max_depth
+      properties:
+        node_count:
+          type: integer
+        edge_count:
+          type: integer
+        max_depth:
+          type: integer
+
+    DatasetConfig:
+      type: object
+      description: 数据集配置 - 与 all_configs JSON 结构对应
+      required:
+        - name
+        - features
+        - splits
+      properties:
+        name:
+          type: string
+          description: 配置名称
+        features:
+          type: object
+          description: |
+            Features schema 定义，描述数据集的列结构。
+            键为字段名，值为字段类型描述对象。
+          additionalProperties:
+            $ref: "#/components/schemas/FeatureDefinition"
+        splits:
+          type: array
+          description: |
+            Splits 信息，描述数据分片（如 train/test/validation）。
+            列表格式，每个元素包含 split 的详细信息。
+          items:
+            $ref: "#/components/schemas/SplitInfo"
+
+    FeatureDefinition:
+      type: object
+      description: |
+        数据集字段类型定义。根据 `_type` 不同有不同的字段组合：
+        - `Value` 类型：包含 `dtype` 和 `_type`
+        - `ClassLabel` 类型：包含 `names` 和 `_type`
+      properties:
+        dtype:
+          type: string
+          description: 数据类型，如 `string`、`int32`、`float64`
+        _type:
+          type: string
+          description: Feature 类型标识
+          enum:
+            - Value
+            - ClassLabel
+            - Sequence
+            - Translation
+            - TranslationVariableLanguages
+            - Image
+            - Audio
+        names:
+          type: array
+          description: ClassLabel 类型的标签名称列表
+          items:
+            type: string
+
+    FileInfo:
+      type: object
+      description: 文件信息
+      required:
+        - filename
+        - s3_path
+        - content_hash
+        - size_bytes
+        - type
+      properties:
+        filename:
+          type: string
+          description: 文件名
+        s3_path:
+          type: string
+          description: S3路径
+        content_hash:
+          type: string
+          description: 文件内容hash
+        size_bytes:
+          type: integer
+          description: 文件大小（字节）
+        type:
+          type: string
+          description: 文件类型
+
+    SplitInfo:
+      type: object
+      description: 分片信息
+      required:
+        - name
+        - files
+      properties:
+        name:
+          type: string
+          description: 分片名称
+        files:
+          type: array
+          description: 文件列表
+          items:
+            $ref: "#/components/schemas/FileInfo"
+
+    DatasetStats:
+      type: object
+      description: 数据集汇总统计信息
+      properties:
+        num_configs:
+          type: integer
+          description: 子数据集（config）总数
+        total_rows:
+          type: integer
+          description: 所有 config 的总行数
+        total_dataset_size:
+          type: integer
+          description: 总数据集大小（bytes）
+
+    # ==================== 版本信息 ====================
+    DatasetVersionDetail:
+      type: object
+      description: 数据集版本的完整信息
+      properties:
+        id:
+          type: integer
+          description: 版本 ID
+        version_seq:
+          type: string
+          description: 版本号，如 `1.0.0`
+        branch:
+          type:
+            - string
+            - "null"
+          description: 分支名称
+        tag:
+          type:
+            - string
+            - "null"
+          description: 标签名称
+        commit_message:
+          type:
+            - string
+            - "null"
+          description: 提交说明
+        size_bytes:
+          type:
+            - integer
+            - "null"
+          description: 版本大小（bytes）
+        content_hash:
+          type:
+            - string
+            - "null"
+          description: 内容哈希
+        is_default:
+          type: boolean
+          description: 是否为默认版本
+        is_prerelease:
+          type: boolean
+          description: 是否为预发布版本
+        created_at:
+          type: string
+          format: date-time
+          description: 创建时间
+        created_by:
+          type:
+            - string
+            - "null"
+          description: 创建者 ID
+        metadata:
+          $ref: "#/components/schemas/DatasetMetadata"
+
+    DatasetVersionSummary:
+      type: object
+      description: 数据集版本摘要信息
+      properties:
+        id:
+          type: integer
+          description: 版本 ID
+        version_seq:
+          type: string
+          description: 版本号
+        branch:
+          type:
+            - string
+            - "null"
+          description: 分支名称
+        tag:
+          type:
+            - string
+            - "null"
+          description: 标签名称
+        is_default:
+          type: boolean
+          description: 是否为默认版本
+        is_prerelease:
+          type: boolean
+          description: 是否为预发布版本
+        created_at:
+          type: string
+          format: date-time
+          description: 创建时间
+
+    # ==================== Metadata ====================
+    DatasetMetadata:
+      type: object
+      description: |
+        数据集元信息，固定 10 个字段。
+        用于描述数据集的任务类型、模态、格式、语言等分类信息。
+      properties:
+        tasks:
+          type:
+            - array
+            - "null"
+          description: 任务类型列表
+          items:
+            type: string
+          examples:
+            - - text-classification
+        sub_tasks:
+          type:
+            - array
+            - "null"
+          description: 子任务类型列表
+          items:
+            type: string
+        modalities:
+          type:
+            - array
+            - "null"
+          description: 数据模态列表
+          items:
+            type: string
+            enum:
+              - text
+              - tabular
+              - image
+              - audio
+              - video
+        formats:
+          type:
+            - array
+            - "null"
+          description: 数据格式列表
+          items:
+            type: string
+            enum:
+              - parquet
+              - csv
+              - json
+              - arrow
+              - text
+              - imagefolder
+        languages:
+          type:
+            - array
+            - "null"
+          description: 语言列表（BCP-47 语言代码）
+          items:
+            type: string
+          examples:
+            - - en
+              - zh
+              - ja
+        size_category:
+          type:
+            - string
+            - "null"
+          description: 数据规模分类
+          enum:
+            - "<1K"
+            - 1K-10K
+            - 10K-100K
+            - 100K-1M
+            - 1M-10M
+            - 10M+
+            - null
+        tags:
+          type:
+            - array
+            - "null"
+          description: 自定义标签列表
+          items:
+            type: string
+            maxLength: 100
+        arxiv:
+          type:
+            - array
+            - "null"
+          description: 相关 arXiv 论文 ID 列表
+          items:
+            type: string
+            pattern: ^\d{4}\.\d{4,5}$
+          examples:
+            - - "1804.07461"
+        libraries:
+          type:
+            - array
+            - "null"
+          description: 兼容的库列表
+          items:
+            type: string
+          examples:
+            - - datasets
+              - pandas
+              - croissant
+        license:
+          type:
+            - string
+            - "null"
+          description: 许可证标识
+          examples:
+            - mit
+            - apache-2.0
+            - other
+
+    DatasetMetadataInput:
+      type: object
+      description: |
+        更新数据集 Metadata 的请求体。
+        采用全量覆盖语义，未传的字段将被置为 `null`。
+
+        ### 字段校验规则
+        | 字段名 | 校验规则 |
+        |--------|----------|
+        | `tasks` | 每项非空字符串 |
+        | `sub_tasks` | 每项非空字符串 |
+        | `modalities` | 枚举值：text, tabular, image, audio, video |
+        | `formats` | 枚举值：parquet, csv, json, arrow, text, imagefolder 等 |
+        | `languages` | BCP-47 语言代码，如 en, zh, ja, fr |
+        | `size_category` | 枚举值：<1K, 1K-10K, 10K-100K, 100K-1M, 1M-10M, 10M+ |
+        | `tags` | 每项非空字符串，单项最长 100 字符 |
+        | `arxiv` | arXiv ID 格式（如 1804.07461 或 2301.00001）|
+        | `libraries` | 每项非空字符串 |
+        | `license` | 许可证标识，如 mit, apache-2.0, other |
+      properties:
+        tasks:
+          type:
+            - array
+            - "null"
+          description: 任务类型列表
+          items:
+            type: string
+            minLength: 1
+        sub_tasks:
+          type:
+            - array
+            - "null"
+          description: 子任务类型列表
+          items:
+            type: string
+            minLength: 1
+        modalities:
+          type:
+            - array
+            - "null"
+          description: 数据模态列表
+          items:
+            type: string
+            enum:
+              - text
+              - tabular
+              - image
+              - audio
+              - video
+        formats:
+          type:
+            - array
+            - "null"
+          description: 数据格式列表
+          items:
+            type: string
+            enum:
+              - parquet
+              - csv
+              - json
+              - arrow
+              - text
+              - imagefolder
+        languages:
+          type:
+            - array
+            - "null"
+          description: 语言列表（BCP-47 语言代码）
+          items:
+            type: string
+            minLength: 1
+        size_category:
+          type:
+            - string
+            - "null"
+          description: 数据规模分类
+          enum:
+            - "<1K"
+            - 1K-10K
+            - 10K-100K
+            - 100K-1M
+            - 1M-10M
+            - 10M+
+            - null
+        tags:
+          type:
+            - array
+            - "null"
+          description: 自定义标签列表
+          items:
+            type: string
+            minLength: 1
+            maxLength: 100
+        arxiv:
+          type:
+            - array
+            - "null"
+          description: 相关 arXiv 论文 ID 列表
+          items:
+            type: string
+            pattern: ^\d{4}\.\d{4,5}$
+        libraries:
+          type:
+            - array
+            - "null"
+          description: 兼容的库列表
+          items:
+            type: string
+            minLength: 1
+        license:
+          type:
+            - string
+            - "null"
+          description: 许可证标识
+
+    # ==================== Metadata 更新结果 ====================
+    MetadataUpdateResult:
+      type: object
+      description: Metadata 更新成功后的返回结果
+      required:
+        - namespace
+        - name
+        - full_name
+        - metadata
+        - updated_at
+      properties:
+        namespace:
+          type: string
+          description: 数据集命名空间
+        name:
+          type: string
+          description: 数据集名称
+        full_name:
+          type: string
+          description: namespace/name 拼接的完整名称
+        metadata:
+          $ref: "#/components/schemas/DatasetMetadata"
+        updated_at:
+          type: string
+          format: date-time
+          description: 更新时间
+
+    # ==================== 数据行 ====================
+    DatasetRowsData:
+      type: object
+      description: 数据行查询结果
+      required:
+        - config
+        - split
+        - offset
+        - limit
+        - total_rows
+        - features
+        - rows
+      properties:
+        config:
+          type: string
+          description: 子数据集名称
+        split:
+          type: string
+          description: 数据分片名称
+        offset:
+          type: integer
+          description: 起始偏移量
+        limit:
+          type: integer
+          description: 返回行数限制
+        total_rows:
+          type: integer
+          description: 该 split 的总行数
+        features:
+          type: object
+          description: 列定义（features schema），方便前端渲染表头
+          additionalProperties:
+            $ref: "#/components/schemas/FeatureDefinition"
+        rows:
+          type: array
+          description: 实际数据行
+          items:
+            type: object
+            description: 单行数据，键为字段名，值为字段值
+            additionalProperties: true
+        role_limited:
+          type: boolean
+          description: 为 true 表示算法角色且当前为评测集，本响应已强制仅返回前 10 行（offset/limit 被服务端覆盖）
+          default: false
+
+    # ==================== S3 临时凭证（USS）====================
+    S3TemporaryCredentialsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - purpose
+      properties:
+        purpose:
+          type: string
+          enum:
+            - read
+            - write
+          description: read=只读（下载数据）；write=写入（须同时传 branch）
+        branch:
+          type:
+            - string
+            - "null"
+          description: 仅当 purpose 为 write 时必填且非空，与版本上传任务 branch 一致；read 可省略
+
+    S3TemporaryCredentialsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - endpoint_url
+        - bucket
+        - region
+        - access_key_id
+        - secret_access_key
+        - session_token
+        - expiration
+      properties:
+        endpoint_url:
+          type: string
+          description: S3 兼容 endpoint URL（path-style 访问）
+        bucket:
+          type: string
+          description: 桶名
+        region:
+          type: string
+          description: 区域标识
+        access_key_id:
+          type: string
+          description: 临时 Access Key Id（USS 场景常见 `tk` 前缀）
+        secret_access_key:
+          type: string
+          description: 临时 Secret Access Key
+        session_token:
+          type: string
+          description: 会话令牌；USS 无 STS 时为空字符串
+          default: ""
+        expiration:
+          type: string
+          description: 过期时间（UTC），如 `2026-03-30T12:00:00Z`
+
+    # ==================== 上传任务创建 API ====================
+    CreateUploadTaskRequest:
+      type: object
+      description: 创建上传任务请求
+      required:
+        - config_name
+        - files
+      properties:
+        branch:
+          type: string
+          description: 分支名，如 main、dev，默认 main
+          default: main
+        config_name:
+          type: string
+          description: 要上传的 config 名称（必填）
+        files:
+          type: array
+          description: 本批要上传的文件列表（content_hash 为 Blake3 64 字符 hex）
+          items:
+            $ref: "#/components/schemas/CreateUploadTaskFileItem"
+        commit_message:
+          type: string
+          description: 版本提交信息，写入 version_upload_tasks.commit_message，完成上传时写入 dataset_versions_tb.commit_message
+        parent_version_seqs:
+          description: 父版本信息，支持列表或字典
+          oneOf:
+            - type: array
+              items:
+                type: string
+            - type: object
+              additionalProperties:
+                type: string
+        repo_source:
+          type: string
+          description: 数据来源，compass=自有，huggingface=HF；新建 repo 时写入 dataset_repos.repo_source，默认 compass
+        description:
+          type: string
+          description: 数据集描述（仓库不存在时用于初始化 repo.description）
+        client_version:
+          type: string
+          description: 可选。创建该版本时使用的客户端/SDK 版本（如 compass.__version__），创建任务时记录，完成上传时写入版本表
+
+    CreateUploadTaskFileItem:
+      type: object
+      required:
+        - content_hash
+        - filename
+        - size_bytes
+      properties:
+        content_hash:
+          type: string
+          minLength: 64
+          maxLength: 64
+          description: 文件内容 Blake3 hash（64 字符 hex）
+        filename:
+          type: string
+          description: 文件名
+        size_bytes:
+          type: integer
+          minimum: 0
+          description: 文件大小（字节）
+        type:
+          type: string
+          description: 文件类型，如 parquet、csv、json
+        split_name:
+          type: string
+          description: 可选。该文件所属的 split 名称；不指定则视为 default
+
+    CreateUploadTaskResponse:
+      type: object
+      description: 创建上传任务响应
+      required:
+        - task_id
+        - version_seq
+        - branch
+        - file_tasks
+      properties:
+        task_id:
+          type: integer
+          description: 版本上传任务 ID（version_upload_tasks.id）
+        version_seq:
+          type: string
+          description: 服务端生成的版本号，格式 {branch}-v{自增序列号}
+        branch:
+          type: string
+        config_name:
+          type: string
+        file_tasks:
+          type: array
+          description: 文件任务列表；status 为 skipped 表示已存在直接复用 s3_path，pending 表示需客户端上传
+          items:
+            $ref: "#/components/schemas/FileTaskItem"
+
+    FileTaskItem:
+      type: object
+      required:
+        - content_hash
+        - filename
+        - status
+      properties:
+        content_hash:
+          type: string
+        filename:
+          type: string
+        status:
+          type: string
+          enum: [pending, skipped]
+          description: pending 需上传，skipped 表示 data_files 中已存在可复用
+        s3_path:
+          type: string
+          description: 当 status 为 skipped 时返回已有 S3 完整路径
+
+    # ==================== 上传完成 API ====================
+    UploadCompleteRequest:
+      type: object
+      description: |
+        完成上传请求。客户端上传的元数据只包含一个 config，不包含 dataset 级别 metadata。
+      required:
+        - branch
+        - config_name
+        - config
+        - file_statuses
+      properties:
+        branch:
+          type: string
+          description: 分支名
+        config_name:
+          type: string
+          description: 当前上传的 config 名称
+        split_name:
+          type: string
+          description: 若创建任务时指定了 split，此处保持一致
+        config:
+          $ref: "#/components/schemas/UploadConfigSingle"
+        file_statuses:
+          type: array
+          description: 各文件上传结果（success/failed），用于更新 file_upload_tasks
+          items:
+            $ref: "#/components/schemas/UploadFileStatus"
+        metadata_json:
+          type: object
+          description: 可选。dataset 级别 metadata，由服务端单独管理
+        pipeline_s3_path:
+          type: string
+          description: 可选。代码快照 S3 路径，如 s3://pipeline_code/{dataset_name}/{version}
+        client_version:
+          type: string
+          description: 可选。创建该版本时使用的客户端/SDK 版本（如 compass.__version__），服务端写入 dataset_versions_tb.client_version；若创建任务时已传则完成时可省略
+
+    UploadConfigSingle:
+      type: object
+      description: |
+        单个 config 元数据，对应 all_configs 中一项。包含 name、features、splits。
+        每个 split 含 name、files（filename、s3_path、content_hash、size_bytes、type）及 num_rows（该 split 行数，由客户端如 Dataset.num_rows 提供）。
+        多模态 Energon 一期可额外传 storage_format、record_profile、delivery_meta、data_verify_report、verify_key、delivery_blend_index。
+        data_verify_report 写入 dataset_versions_tb.data_verify_report（按 config name 索引），不写入 all_configs。
+      required:
+        - name
+        - splits
+      properties:
+        name:
+          type: string
+        features:
+          type: object
+          description: 列定义（features schema）
+        storage_format:
+          type: string
+          description: 对象形态，如 parquet、jsonl
+        record_profile:
+          type: string
+          description: 行级语义剖面 multimodal / text
+        delivery_meta:
+          type: object
+          description: 交付元数据（jsonl_path 键存主 Parquet 的 S3 URI、dataset_name、task_type、dataset_id、commit_id 等）
+        data_verify_report:
+          type: object
+          description: 本 config 校验报告（stats + 结构化合并）；入库至版本表 data_verify_report 映射项，不含在 all_configs
+        verify_key:
+          type: string
+        delivery_blend_index:
+          type: integer
+        splits:
+          type: array
+          items:
+            $ref: "#/components/schemas/UploadSplit"
+
+    UploadSplit:
+      type: object
+      description: 单个 split，含 name、files 及 num_rows（该 split 行数，由客户端通过 datasets 包如 Dataset.num_rows 获取）
+      required:
+        - name
+        - files
+      properties:
+        name:
+          type: string
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/UploadFileInConfig"
+        num_rows:
+          type: integer
+          minimum: 0
+          description: 该 split 的行数，由客户端通过 datasets 包如 Dataset.num_rows 获取；服务端合并时写入 all_configs，并参与汇总 metadata.num_rows
+
+    UploadFileInConfig:
+      type: object
+      description: all_configs 中文件项，与 data_files 及 S3 路径规范一致
+      required:
+        - filename
+        - s3_path
+        - content_hash
+        - size_bytes
+      properties:
+        filename:
+          type: string
+        s3_path:
+          type: string
+          description: S3 完整路径，格式 s3://{bucket}/{namespace}/{repo_name}/{branch}/{config}/{split}/{content_hash}/{filename}
+        content_hash:
+          type: string
+          minLength: 64
+          maxLength: 64
+          description: Blake3 64 字符 hex
+        size_bytes:
+          type: integer
+        type:
+          type: string
+          description: 文件类型，如 parquet、csv、json
+
+    UploadFileStatus:
+      type: object
+      required:
+        - content_hash
+        - status
+      properties:
+        content_hash:
+          type: string
+        status:
+          type: string
+          enum: [pending, uploading, success, failed, skipped]
+          description: 与 file_upload_tasks.status 一致
+        error_message:
+          type: string
+
+    UploadCompleteResponse:
+      type: object
+      description: 完成上传响应
+      properties:
+        task:
+          $ref: "#/components/schemas/UploadTaskResponse"
+        version_seq:
+          type: string
+          description: 新创建版本的版本号（dataset_versions_tb.version_seq）
+        version_id:
+          type: integer
+          description: 新创建版本的主键 id（dataset_versions_tb.id）
+
+    UploadTaskResponse:
+      type: object
+      description: 版本上传任务信息，对应 version_upload_tasks 表；含 AIS 同步状态（参见《与ais同步数据集方案》）
+      properties:
+        id:
+          type: integer
+          description: version_upload_tasks.id
+        status:
+          type: string
+          enum: [pending, running, success, failed, cancelled]
+        branch:
+          type: string
+        version_seq:
+          type: string
+        total_files:
+          type: integer
+        completed_files:
+          type: integer
+        failed_files:
+          type: integer
+        error_message:
+          type: string
+        ais_sync_status:
+          type: string
+          enum: [pending, running, success, failed, skipped]
+          description: 同步到 AIS 状态，对应 version_upload_tasks.ais_sync_status
+        ais_sync_error_message:
+          type: string
+          nullable: true
+          description: AIS 同步失败时的错误信息
+        ais_sync_progress:
+          type: integer
+          nullable: true
+          description: AIS 同步进度 0-100
+        created_by:
+          type: string
+        created_at:
+          type: string
+        started_at:
+          type: string
+        completed_at:
+          type: string
+        updated_at:
+          type: string
+
+    AisSyncStatusItem:
+      type: object
+      description: 单条 AIS 同步状态，对应 ds_ais_version_commit_mapping 记录（参见《与ais同步数据集方案》§1.5）
+      properties:
+        ais_project_id:
+          type: integer
+          format: int64
+          description: AIS 项目 ID
+        ais_sync_status:
+          type: string
+          enum: [pending, running, success, failed, skipped]
+          description: 同步任务状态
+        ais_sync_progress:
+          type: integer
+          nullable: true
+          description: 同步进度 0-100
+        ais_sync_error_message:
+          type: string
+          nullable: true
+          description: 同步失败时的错误信息
+        ais_commit_id:
+          type: string
+          nullable: true
+          description: AIS 侧 commit ID（可选返回）
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 最后更新时间
+
+    PushAisReferenceRequest:
+      type: object
+      description: 推送 ais_reference 请求体
+      required:
+        - repo_id
+        - datasource_path
+      properties:
+        repo_id:
+          type: string
+          minLength: 1
+          description: |
+            数据集路径：`namespace/repo_name`，或仅仓库名。
+            仅仓库名时 namespace 由 Token 绑定 AIS 项目展示名推导；Token 无 ais_project_id 时为 compass。
+        datasource_path:
+          type: string
+          minLength: 1
+          description: |
+            AIS 数据源路径（create_commit 的 datasetDir），如 hdfs://...；
+            服务端据此调 AIS GET /datasource 做最长前缀匹配以得到 create_dataset 的 dsid。
+        ais_project_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: AIS 项目 ID（须已在 compass_ais_project）；省略则用 Token 绑定的 ais_project_id
+        description:
+          type: string
+          nullable: true
+          description: AIS dataset 描述；默认用仓库 description
+        commit_message:
+          type: string
+          nullable: true
+          description: AIS commit 描述
+
+    PushAisReferenceData:
+      type: object
+      required:
+        - namespace
+        - repo_name
+        - repo_id
+        - ais_project_id
+        - ais_dataset_id
+        - ais_data_access_id
+        - version_seq
+        - datasource_path
+      properties:
+        namespace:
+          type: string
+        repo_name:
+          type: string
+        repo_id:
+          type: integer
+          format: int64
+        ais_project_id:
+          type: integer
+          format: int64
+        ais_dataset_id:
+          type: integer
+          format: int64
+        ais_data_access_id:
+          type: integer
+          format: int64
+          description: 本次 create_dataset 使用的 dsid（服务端按 datasource_path 解析）
+        ais_commit_id:
+          type: string
+          nullable: true
+          description: 请求内 create_commit 返回并落库的 AIS commit id；失败时接口 400
+        version_seq:
+          type: string
+        datasource_path:
+          type: string
+
+    PushAisReferenceResponse:
+      allOf:
+        - $ref: "#/components/schemas/BaseResponse"
+        - type: object
+          required:
+            - data
+          properties:
+            data:
+              $ref: "#/components/schemas/PushAisReferenceData"
+
+  responses:
+    BadRequest:
+      description: 请求参数错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            paramValidationFailed:
+              summary: 参数校验失败
+              value:
+                code: 40001
+                message: "Validation failed"
+                details:
+                  - field: page_size
+                    message: "Must be between 1 and 100"
+            invalidConfig:
+              summary: 无效的 config 名称
+              value:
+                code: 40002
+                message: "Invalid config name: 'unknown_config'"
+                details: null
+            invalidSplit:
+              summary: 无效的 split 名称
+              value:
+                code: 40003
+                message: "Invalid split name: 'unknown_split'"
+                details: null
+
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            datasetNotFound:
+              summary: 数据集不存在
+              value:
+                code: 40401
+                message: "Dataset not found: nyu-mll/glue"
+                details: null
+            versionNotFound:
+              summary: 指定版本不存在
+              value:
+                code: 40402
+                message: "Version not found: 2.0.0"
+                details: null
+            noData:
+              summary: 指定 config/split 无数据
+              value:
+                code: 40403
+                message: "No data found for config 'ax', split 'train'"
+                details: null
+
+    InternalError:
+      description: 服务器内部错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            internalError:
+              summary: 内部服务错误
+              value:
+                code: 50001
+                message: "Internal server error"
+                details: null
+            storageUnavailable:
+              summary: 数据存储服务不可用
+              value:
+                code: 50301
+                message: "Storage service unavailable"
+                details: null
